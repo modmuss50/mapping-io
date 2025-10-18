@@ -16,15 +16,22 @@
 
 package net.fabricmc.mappingio.format.enigma;
 
-import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import net.fabricmc.mappingio.MappingFlag;
 import net.fabricmc.mappingio.MappingUtil;
@@ -89,18 +96,58 @@ public final class EnigmaDirReader {
 			private boolean visitContent;
 		};
 
+		int readThreads = Math.min(8, Runtime.getRuntime().availableProcessors());
+		ExecutorService fileReadExecutor = Executors.newFixedThreadPool(readThreads);
+		ExecutorService mappingApplyExecutor = Executors.newSingleThreadExecutor();
+		List<CompletableFuture<Void>> futures = new ArrayList<>();
+
 		Files.walkFileTree(dir, new SimpleFileVisitor<Path>() {
 			@Override
-			public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-				if (file.getFileName().toString().endsWith("." + MappingFormat.ENIGMA_FILE.fileExt)) {
-					try (BufferedReader reader = Files.newBufferedReader(file)) {
-						EnigmaFileReader.read(reader, sourceNs, targetNs, delegatingVisitor);
-					}
+			public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+				if (!file.getFileName().toString().endsWith("." + MappingFormat.ENIGMA_FILE.fileExt)) {
+					return FileVisitResult.CONTINUE;
 				}
 
+				CompletableFuture<Void> future = CompletableFuture
+						.supplyAsync(() -> {
+							try {
+								return Files.newBufferedReader(file);
+							} catch (IOException e) {
+								throw new UncheckedIOException(e);
+							}
+						}, fileReadExecutor)
+						.thenApplyAsync(reader -> {
+							try {
+								EnigmaFileReader.read(reader, sourceNs, targetNs, delegatingVisitor);
+							} catch (IOException e) {
+								throw new UncheckedIOException(e);
+							}
+
+							return reader;
+						}, mappingApplyExecutor)
+						.thenAcceptAsync(reader -> {
+							try {
+								reader.close();
+							} catch (IOException e) {
+								throw new UncheckedIOException(e);
+							}
+						}, fileReadExecutor);
+
+				futures.add(future);
 				return FileVisitResult.CONTINUE;
 			}
 		});
+
+		for (CompletableFuture<Void> future : futures) {
+			try {
+				future.get(); // Throws if any exceptions occurred during processing
+			} catch (InterruptedException | ExecutionException e) {
+				throw new RuntimeException(e);
+			}
+		}
+
+		join(mappingApplyExecutor);
+		join(fileReadExecutor);
 
 		if (visitor.visitEnd() && parentVisitor == null) return;
 
@@ -109,5 +156,17 @@ public final class EnigmaDirReader {
 		}
 
 		((MappingTree) visitor).accept(parentVisitor);
+	}
+
+	private static void join(ExecutorService executor) {
+		executor.shutdown();
+
+		try {
+			if (!executor.awaitTermination(10, TimeUnit.HOURS)) {
+				throw new RuntimeException("Timed out waiting for executor to terminate");
+			}
+		} catch (InterruptedException e) {
+			throw new RuntimeException(e);
+		}
 	}
 }
